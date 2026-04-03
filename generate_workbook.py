@@ -460,7 +460,7 @@ def _ov_store_summary(ws, row: int) -> int:
 
         # I — Average days per absence (excludes blanks/zeros)
         _cell(
-            f'=IFERROR(AVERAGEIF(\'{sn}\'!$F${DS}:$F${DE},">0"),"—")',
+            f'=IFERROR(AVERAGEIF(\'{sn}\'!$F${DS}:$F${DE},">0"),"N/A")',
             fmt="0.0"
         )
 
@@ -607,9 +607,9 @@ def _ov_weekly_table(ws, row: int, title: str,
     ws.merge_cells(f"A{row}:M{row}")
     c = ws[f"A{row}"]
     c.value = (
-        f'="Absence start dates: "'
-        f'&TEXT({start_ref},"DD/MM/YYYY")'
-        f'&" to "&TEXT({end_ref},"DD/MM/YYYY")'
+        f'=CONCATENATE("Absence start dates: ",'
+        f'TEXT({start_ref},"DD/MM/YYYY")," to ",'
+        f'TEXT({end_ref},"DD/MM/YYYY"))'
     )
     c.font      = _font(C_NAVY_DARK, italic=True, size=9)
     c.alignment = _align("center", "center")
@@ -718,6 +718,51 @@ def _ov_column_widths(ws) -> None:
 
 
 # ===========================================================================
+#  POST-PROCESSING: add ca="1" to dynamic array formula cells
+# ===========================================================================
+def _fix_dynamic_arrays(xlsx_path: str) -> None:
+    """
+    openpyxl has no API to set ca='1' on formula cells.  Excel 365 requires
+    this attribute on <f> elements that use dynamic array functions (VSTACK,
+    FILTER, HSTACK, CHOOSECOLS, etc.) so it recognises them as spill formulas
+    rather than removing them during file repair/validation.
+    """
+    import zipfile
+    import os
+    import re
+
+    DYNAMIC = re.compile(
+        r'\b(VSTACK|FILTER|HSTACK|CHOOSECOLS|SORT|UNIQUE|SEQUENCE)\b'
+    )
+    tmp = xlsx_path + ".tmp"
+
+    with zipfile.ZipFile(xlsx_path, "r") as zin:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if (item.filename.startswith("xl/worksheets/")
+                        and item.filename.endswith(".xml")):
+                    text = data.decode("utf-8")
+
+                    def _patch(m: re.Match) -> str:
+                        body = m.group(1)
+                        # [^<]+ matches formula body safely because all </>
+                        # chars inside formulas are XML-escaped as &lt;/&gt;
+                        return (
+                            f'<f ca="1">{body}'
+                            if DYNAMIC.search(body)
+                            else m.group(0)
+                        )
+
+                    text = re.sub(r"<f>([^<]+)", _patch, text)
+                    data = text.encode("utf-8")
+                zout.writestr(item, data)
+
+    os.replace(tmp, xlsx_path)
+    print("Dynamic array formulas patched (ca='1' added).")
+
+
+# ===========================================================================
 #  ENTRY POINT
 # ===========================================================================
 def main() -> None:
@@ -737,6 +782,9 @@ def main() -> None:
     wb.save(out_path)
     print(f"Workbook saved: {out_path}")
     print(f"Sheets:         {wb.sheetnames}")
+
+    # Post-process: inject ca="1" on dynamic array formula cells
+    _fix_dynamic_arrays(out_path)
 
 
 if __name__ == "__main__":
